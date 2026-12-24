@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.1.0-beta — 2026-12-24
+
+First beta. It fixes bugs in 0.0.1-alpha that could change a container's
+configuration without notice or lose the container during `recreate`.
+Everyone using the alpha should upgrade.
+
+Tested against a real Docker daemon on Linux, but not yet on Synology or
+TrueNAS hardware. Try it on a throwaway container first.
+
+### Upgrading
+
+- `recreate` now keeps the original as `<name>.sdmf-backup` until the
+  replacement has stayed up for `SDMF_SETTLE_SECONDS` (default 5), and
+  refuses containers created with `--rm`.
+- `export-all` and `next` exit non-zero when a container could not be
+  converted. Scripts that call them may need to handle this.
+- Files exported by 0.0.1-alpha may show up as `*.generated` candidates.
+  Review them: the older file may contain altered or missing settings.
+
 ### Fixed
 
 - Values containing `$`, `#`, quotes, or spaces now survive migration.
