@@ -118,6 +118,17 @@ run_result=$(eval "$suggestion") # nosemgrep: shell-eval-usage — the eval is t
 [[ "$run_result" == *'<--restart>'*'<unless-stopped>'* ]]
 [[ "$run_result" == *'<--network>'*'<custom-net>'* ]]
 [[ "$run_result" == *'<--entrypoint>'*'</entry>'*'--entry-flag'* ]]
+if usage_output=$("$repo_dir/lib/container_recreate.sh" 2>&1); then
+  printf 'Recreate hint accepted a missing container name\n' >&2
+  exit 1
+fi
+[[ "$usage_output" = *'Usage:'* ]]
+debug_output=$("$repo_dir/lib/container_recreate.sh" review-test debug)
+[[ "$debug_output" = *'DEBUG: image name'* && "$suggestion" != *'DEBUG:'* ]]
+# A container with none of the optional settings must not trip strict mode.
+bare_output=$(DOCKER_FIXTURE='[{"Name":"/bare","Config":{"Image":"i"},"HostConfig":{}}]' \
+  "$repo_dir/lib/container_recreate.sh" bare)
+[[ "$bare_output" = *'--name'*'bare'* ]]
 printf 'Container recreation rendering tests passed\n'
 
 compose_path="$test_tmp_dir/compose  file.yml"

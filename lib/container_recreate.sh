@@ -1,13 +1,15 @@
 #!/bin/bash
+set -euo pipefail
+
 SCRIPT_DIR=$(dirname "$(realpath "$0")")
 readonly SCRIPT_DIR
 # shellcheck source=lib/platform.sh
 . "${SCRIPT_DIR}/platform.sh"
 
-if [[ "$2" == "debug" ]] ; then
+if [[ "${2:-}" = "debug" ]] ; then
   readonly DEBUG=true
 else
-  readonly DEBUG=fale
+  readonly DEBUG=false
 fi
 
 debug() {
@@ -17,7 +19,7 @@ debug() {
 }
 
 # Check if a container ID or name was provided
-if [[ -z "$1" ]]; then
+if [[ -z "${1:-}" ]]; then
   echo "Usage: $0 <container_name_or_id>"
   exit 1
 fi

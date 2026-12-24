@@ -29,11 +29,12 @@
 ### Changed
 
 - Updated the privileged end-to-end test image from Docker 28 to Docker 29.
-- CI: Semgrep moved from an inline `pip3 install semgrep==1.176.0` pin
-  to hashed `.github/requirements-ci.txt` (compiled from
-  `requirements-ci.in`, Python 3.12), installed with `--require-hashes`.
-  Bumped Semgrep to 1.181.0; the version is now Dependabot-visible via
-  a new `pip` ecosystem entry for `/.github`.
+- CI: Semgrep runs from its official container image, pinned by version and
+  digest (now 1.190.0), instead of a `pip3 install`.
+- Pinned the test base images by digest and added a Dependabot `docker`
+  entry for them.
+- `lib/container_recreate.sh` now runs with `set -euo pipefail` like the
+  other scripts.
 - Added informational Bash line-coverage reporting: the mocked regression
   suite runs under kcov in CI and uploads a cobertura report to Codecov
   (never blocks CI). The e2e suite is deliberately uninstrumented.

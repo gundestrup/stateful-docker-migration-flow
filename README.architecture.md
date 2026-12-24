@@ -145,8 +145,9 @@ ROOT/
     └── <container>.env                   (mode 600)
 ```
 
-One directory per stack — drops straight into Dockge, dockhand, Arcane,
-Komodo, or plain `docker compose`.
+One directory per stack. Plain `docker compose` needs `-f` because the file
+does not use a default name; see [README.md](README.md) for use with
+Compose managers.
 
 ## Safety invariants — the no-data-loss design
 
@@ -205,7 +206,7 @@ stop-before-rm ordering, aborted-confirmation, `validate`,
 
 ### End-to-end suite — `tests/e2e.sh` in `tests/Dockerfile.e2e`
 
-`docker:28-dind` with `--privileged`; starts a real `dockerd` on the
+`docker:29-dind` with `--privileged`; starts a real `dockerd` on the
 socket, builds a hermetic test image by `docker import`ing the
 container's own busybox + musl loader (zero network pulls), then creates
 real fixtures:
@@ -248,15 +249,17 @@ recreated network dependency, and exports continuing past a failure.
 
 | Job | What it runs |
 | --- | --- |
-| `regression-tests` | build + run `tests/Dockerfile` |
+| `regression-tests` | build + run `tests/Dockerfile` under kcov, upload coverage |
 | `e2e-tests` | build + run `tests/Dockerfile.e2e` (`--privileged`) |
 | `e2e-fidelity` | build + run `tests/e2e_fidelity.sh` (`--privileged`) |
 | `shell-analysis` | `bash -n` + `shellcheck -x` over all scripts |
 | `semgrep` | `.semgrep.yml` repo-local rules, `--error` |
+| `sonar` | SonarQube Cloud scan with the kcov report (skips without `SONAR_TOKEN`) |
 | `markdownlint` | markdownlint-cli2 over docs globs |
 
 Workflow hardening: `permissions: contents: read`, full-SHA action pins,
-concurrency cancel-in-progress, dependabot with a 7-day cooldown.
+concurrency cancel-in-progress, dependabot (actions and test base images) with a
+7-day cooldown. The Semgrep image in the workflow is bumped by hand.
 
 ## Toolchain and knowledge base
 

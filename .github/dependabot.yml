@@ -13,3 +13,15 @@ updates:
       - dependency-type: all
     cooldown:
       default-days: 7
+  # Base images of the test Dockerfiles.
+  - package-ecosystem: docker
+    directory: "/tests"
+    schedule:
+      interval: weekly
+      timezone: Etc/UTC
+    groups:
+      test-images:
+        patterns:
+          - "*"
+    cooldown:
+      default-days: 7
