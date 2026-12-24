@@ -48,7 +48,7 @@ each script also runs standalone (e.g.
 ```text
 inventory ──► export ──► validate ──► recreate ──► manifest
  (list)      (next/      (compose     (RECREATE →   (JSON state
-             export-all)  config)     stop→rm→up)    tracking)
+             export-all)  config)     swap/rollback)  tracking)
 ```
 
 1. **Inventory** — `docker ps -aq` (stopped containers included), then one
@@ -65,8 +65,11 @@ inventory ──► export ──► validate ──► recreate ──► manif
 3. **Validate** — `compose -f <file> config` against the generated file
    (or its `.generated` candidate if the user hasn't reconciled yet).
 4. **Recreate** — re-validates, prints the current logger, requires typed
-   `RECREATE`, then `docker stop` → `docker rm` (never `-v`) →
-   `compose up -d --force-recreate`.
+   `RECREATE`, then `docker stop` → `docker rename` to
+   `<name>.sdmf-backup` → `compose up -d --force-recreate`. Once the
+   replacement stays up the backup is removed (never `-v`); on failure or
+   interrupt the original is renamed back and restarted. A container already
+   owned by its own generated project is handed straight to Compose.
 5. **Manifest** — `compose-export-manifest.json` (mode `600`) records
    state so re-runs converge instead of redoing work.
 
@@ -110,7 +113,7 @@ message) that is recorded in the manifest:
 | `candidate-generated` | existing file differs; `*.generated` written + diff shown |
 | `compose-managed` | already has a Compose project file on disk |
 | `pending-compose-recreate` | Compose-managed but needs `up -d --force-recreate` |
-| `conversion-failed` | converter errored; export aborted non-zero |
+| `conversion-failed` | converter errored; other containers continue, exit is non-zero, `--next` skips it until `export-all` retries |
 
 ## Manifest
 
@@ -233,12 +236,21 @@ preserved, both canaries intact, env preserved. `--next` then exports the
 dependency target before dependents, skips portainer entirely, and
 converges with "No containers still need Compose conversion".
 
+### Before/after suite — `tests/e2e_fidelity.sh`
+
+Runs in the same dind image. It snapshots `docker inspect` of containers
+with awkward values (`$`, quotes, backslashes, multi-line scripts) and many
+runtime settings, migrates them, and compares property by property. It also
+covers rollback (missing image, crashing replacement, interrupt), a
+recreated network dependency, and exports continuing past a failure.
+
 ### CI — `.github/workflows/ci.yml`
 
 | Job | What it runs |
 | --- | --- |
 | `regression-tests` | build + run `tests/Dockerfile` |
 | `e2e-tests` | build + run `tests/Dockerfile.e2e` (`--privileged`) |
+| `e2e-fidelity` | build + run `tests/e2e_fidelity.sh` (`--privileged`) |
 | `shell-analysis` | `bash -n` + `shellcheck -x` over all scripts |
 | `semgrep` | `.semgrep.yml` repo-local rules, `--error` |
 | `markdownlint` | markdownlint-cli2 over docs globs |

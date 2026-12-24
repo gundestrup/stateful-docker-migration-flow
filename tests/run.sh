@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_dir=$(cd "$(dirname "$0")/.." && pwd -P)
 test_tmp_dir=$(mktemp -d)
+export SDMF_SETTLE_SECONDS=0
 trap 'rm -rf "$test_tmp_dir"' EXIT
 
 docker() {
@@ -15,6 +16,17 @@ docker() {
           net-dep-app) printf 'container:vpn-gw\n' ;;
           *) printf 'bridge\n' ;;
         esac
+      elif [[ "$2" == *.sdmf-backup ]]; then
+        # The backup exists only between `rename` and `rm`/restore.
+        [[ -e "$MOCK_DOCKER_LOG.backup" ]]
+      elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.State.Running}}' ]]; then
+        printf 'true\n'
+      elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.HostConfig.AutoRemove}}' ]]; then
+        printf 'false\n'
+      elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{index .Config.Labels "com.docker.compose.project"}}' ]]; then
+        printf '%s\n' "${MOCK_COMPOSE_PROJECT:-}"
+      elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' ]]; then
+        printf '%s\n' "${MOCK_REPLACEMENT_STATE:-running 0 0}"
       elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.Name}}' ]]; then
         printf '/%s\n' "$2"
       elif [[ "${3:-}" = '--format' ]] && [[ "${MOCK_LIST_MODE:-}" = 'true' ]]; then
@@ -57,8 +69,12 @@ docker() {
       printf 'MOCK_DOCKER_RUN\n'
       printf '<%s>\n' "$@"
       ;;
-    stop|rm)
-      [[ -z "${MOCK_DOCKER_LOG:-}" ]] || printf '%s %s\n' "$1" "${2:-}" >> "$MOCK_DOCKER_LOG"
+    stop|start|rm|rename)
+      [[ -z "${MOCK_DOCKER_LOG:-}" ]] || printf '%s\n' "$*" >> "$MOCK_DOCKER_LOG"
+      case "$*" in
+        rename*.sdmf-backup) : > "$MOCK_DOCKER_LOG.backup" ;;
+        rename*|rm*.sdmf-backup) rm -f "$MOCK_DOCKER_LOG.backup" ;;
+      esac
       ;;
     compose)
       shift
@@ -248,6 +264,37 @@ if grep -Fq "$anon_volume" "$fresh_dir/review-test.docker-compose.yml"; then
 fi
 printf 'Docker inspect conversion tests passed\n'
 
+literal_dir=$(mktemp -d)
+network_id=$(printf 'b%.0s' {1..64})
+jq -n --arg id "$network_id" '[{Id:"c1b2c3d4e5f6",Name:"/literal",
+  Config:{Image:"example/test:1",Hostname:"inherited",Cmd:["sh","-c","echo $A\nexit"],
+    Healthcheck:{Test:["CMD","probe","$B"]},Env:["APOS=it\u0027s $5","HASH=a #b"]},
+  HostConfig:{NetworkMode:("container:"+$id),PublishAllPorts:true,NanoCpus:1500000000,
+    Mounts:[{Type:"tmpfs",Target:"/t",TmpfsOptions:{SizeBytes:1024,Mode:1023}}]},
+  Mounts:[{Type:"tmpfs",Destination:"/t",RW:true}]}]' > "$literal_dir/inspect.json"
+literal_warnings=$("$repo_dir/lib/export_to_compose.sh" "$literal_dir/inspect.json" "$literal_dir" 2>&1 >/dev/null)
+literal_file="$literal_dir/literal.docker-compose.yml"
+[[ "$literal_warnings" == *'WARNING: literal: not converted: publish-all ports'* ]]
+[[ "$literal_warnings" == *'network_mode refers to a container ID'* ]]
+grep -Fq '# REVIEW: not converted: publish-all ports' "$literal_file"
+# shellcheck disable=SC2016 # $$ is the escaped form Compose reads as $
+grep -Fxq '      - "echo $$A\nexit"' "$literal_file"
+grep -Fxq '        - "CMD"' "$literal_file"
+# Compose before 2.29 cannot unescape a quote inside single quotes.
+# shellcheck disable=SC2016 # the backslash-escaped $ is the expected output
+grep -Fxq 'APOS="it'"'"'s \$5"' "$literal_dir/literal.env"
+grep -Fxq "HASH='a #b'" "$literal_dir/literal.env"
+grep -Fxq '    cpus: 1.5' "$literal_file"
+grep -Fxq '      - "/t:size=1024,mode=1777"' "$literal_file"
+if grep -Fq 'hostname:' "$literal_file"; then
+  printf 'Hostname emitted alongside a shared network namespace\n' >&2
+  exit 1
+fi
+"$repo_dir/lib/export_to_compose.sh" --force --network-container vpn \
+  "$literal_dir/inspect.json" "$literal_dir" >/dev/null 2>&1
+grep -Fxq '    network_mode: "container:vpn"' "$literal_file"
+printf 'Literal-value and unsupported-setting tests passed\n'
+
 selected_dir=$(mktemp -d)
 MOCK_LIST_MODE=unmanaged
 export MOCK_LIST_MODE
@@ -302,12 +349,37 @@ export MOCK_LIST_MODE MOCK_DOCKER_LOG
 recreate_output=$(printf 'RECREATE\n' | "$repo_dir/sdmf" recreate "$next_dir" review-test)
 [[ "$recreate_output" == *'currently uses logger'* ]]
 grep -Fxq 'stop review-test' "$MOCK_DOCKER_LOG"
-grep -Fxq 'rm review-test' "$MOCK_DOCKER_LOG"
+line_of() { grep -nF -- "$1" "$MOCK_DOCKER_LOG" | head -n 1 | cut -d: -f1; }
+[[ "$(line_of 'stop review-test')" -lt "$(line_of 'rename review-test review-test.sdmf-backup')" ]]
+[[ "$(line_of 'rename review-test ')" -lt "$(line_of 'up -d --force-recreate')" ]]
+# The original may only be removed once the replacement is up.
+[[ "$(line_of 'up -d --force-recreate')" -lt "$(line_of 'rm review-test.sdmf-backup')" ]]
+if grep -Eq '^rm (.* )?-v' "$MOCK_DOCKER_LOG"; then
+  printf 'Recreate removed volumes\n' >&2
+  exit 1
+fi
+
+: > "$MOCK_DOCKER_LOG"
+if printf 'RECREATE\n' | MOCK_REPLACEMENT_STATE='restarting 1 3' \
+  "$repo_dir/sdmf" recreate "$next_dir" review-test >/dev/null 2>&1; then
+  printf 'Recreate accepted a crash-looping replacement\n' >&2
+  exit 1
+fi
+[[ "$(line_of 'rename review-test.sdmf-backup review-test')" -lt "$(line_of 'start review-test')" ]]
+if grep -Fxq 'rm review-test.sdmf-backup' "$MOCK_DOCKER_LOG"; then
+  printf 'Rollback removed the original container\n' >&2
+  exit 1
+fi
+# A container this tool already migrated belongs to Compose; no rename dance.
+: > "$MOCK_DOCKER_LOG"
+printf 'RECREATE\n' | MOCK_COMPOSE_PROJECT=review-test \
+  "$repo_dir/sdmf" recreate "$next_dir" review-test >/dev/null 2>&1
 grep -Fq 'up -d --force-recreate' "$MOCK_DOCKER_LOG"
-stop_line=$(grep -nFx 'stop review-test' "$MOCK_DOCKER_LOG" | cut -d: -f1)
-rm_line=$(grep -nFx 'rm review-test' "$MOCK_DOCKER_LOG" | cut -d: -f1)
-[[ "$stop_line" -lt "$rm_line" ]]
-printf 'Recreate stop-before-remove tests passed\n'
+if grep -Eq '^(stop|rename|rm) ' "$MOCK_DOCKER_LOG"; then
+  printf 'Recreate bypassed Compose for a Compose-owned container\n' >&2
+  exit 1
+fi
+printf 'Recreate ordering and rollback tests passed\n'
 
 validate_output=$("$repo_dir/sdmf" validate "$next_dir" review-test)
 [[ "$validate_output" == *'Compose configuration is valid'* ]]
@@ -320,7 +392,7 @@ if printf 'WRONG\n' | "$repo_dir/sdmf" recreate "$next_dir" review-test >/dev/nu
   printf 'Recreate proceeded without RECREATE confirmation\n' >&2
   exit 1
 fi
-if grep -Eq '^(stop|rm) ' "$MOCK_DOCKER_LOG"; then
+if grep -Eq '^(stop|rename|rm) ' "$MOCK_DOCKER_LOG"; then
   printf 'Recreate touched Docker after an aborted confirmation\n' >&2
   exit 1
 fi
@@ -377,6 +449,19 @@ cdb_output=$("$repo_dir/lib/list_containers.sh" --compose-dir "$cdb_dir" --conta
 [[ ! -e "$cdb_dir/compose-web" ]]
 jq -e '.containers["compose-web"].conversion == "pending-compose-recreate"' \
   "$cdb_dir/compose-export-manifest.json" >/dev/null
+# The Compose-managed container is reported first; others must stay pending
+# rather than being marked done without ever having been exported.
+MOCK_LIST_MODE=multi
+MOCK_DOCKER_IDS=plain-app
+export MOCK_LIST_MODE MOCK_DOCKER_IDS
+mixed_dir=$(mktemp -d)
+jq -n '{version:1,containers:{"plain-app":{conversion:"conversion-failed"}}}' \
+  > "$mixed_dir/compose-export-manifest.json"
+if mixed_output=$("$repo_dir/lib/list_containers.sh" --compose-dir "$mixed_dir" --container-dirs --next 2>&1); then
+  printf 'A failed container was reported as converted\n' >&2
+  exit 1
+fi
+[[ "$mixed_output" == *'Conversion failed earlier for: plain-app'* ]]
 printf 'Compose-managed next-container tests passed\n'
 
 dep_dir=$(mktemp -d)

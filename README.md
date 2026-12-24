@@ -161,9 +161,12 @@ doctor -> inventory -> export -> validate -> recreate -> manifest
    `ROOT/<name>/<name>.docker-compose.yml` and a private
    `ROOT/<name>/<name>.env` (mode `600`).
 3. **Validate** — runs `compose config` against the generated file.
-4. **Recreate** — after you type `RECREATE`, the old container is stopped,
-   removed, and recreated by Compose. Bind-mounted folders and named
-   volumes are untouched.
+4. **Recreate** — after you type `RECREATE`, the old container is stopped
+   and set aside as `<name>.sdmf-backup` while Compose creates the
+   replacement. The original is removed only once the replacement has stayed
+   up for `SDMF_SETTLE_SECONDS` (default 5); otherwise it is restored.
+   Bind-mounted folders and named volumes are untouched. Containers created
+   with `--rm` are refused because stopping them deletes them.
 5. **Track** — a private `compose-export-manifest.json` (mode `600`)
    records each container's logger and conversion state (`pending`,
    `written`, `candidate-generated`, `already-converted`,
@@ -186,6 +189,15 @@ doctor -> inventory -> export -> validate -> recreate -> manifest
   logs, or the manifest.
 - Command-line-rendering suggestions (`lib/container_recreate.sh`) shell-escape
   every argument so container metadata can never become executable syntax.
+- Settings with no Compose equivalent here (publish-all ports, cpuset-mems,
+  realtime CPU and block I/O limits, volume subpaths, network driver
+  options) print a `WARNING:` and leave a `# REVIEW:` comment in the file.
+- Two things are not detected: log options (the logger always becomes
+  `local`), and a custom MAC address on Docker versions that only report it
+  per network, where it cannot be told apart from a generated one.
+- `export-all` and `next` continue past a container that cannot be converted
+  (for example an environment value containing a newline), then exit
+  non-zero and name it.
 - Detection failures abort instead of silently passing.
 
 ## Platforms
@@ -256,6 +268,7 @@ fixture container, rewrites its `hostconfig.json` to the removed `db` logger
 ```bash
 docker build -t sdmf-e2e-tests -f tests/Dockerfile.e2e .
 docker run --rm --privileged -v "$PWD:/workspace:ro" sdmf-e2e-tests
+docker run --rm --privileged -v "$PWD:/workspace:ro" sdmf-e2e-tests bash tests/e2e_fidelity.sh
 ```
 
 Verified in e2e: the `db` container cannot start → export → `RECREATE` →

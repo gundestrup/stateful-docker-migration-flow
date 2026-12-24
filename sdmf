@@ -21,7 +21,7 @@ Actions:
   export-all [ROOT] [--fresh-anonymous-volumes]
                                  Export all non-Compose containers
   validate ROOT CONTAINER        Validate generated Compose output
-  recreate ROOT CONTAINER        Stop, remove, and recreate a container
+  recreate ROOT CONTAINER        Replace a container; restores it on failure
   compose-recreate COMPOSE_FILE  Run Compose force-recreate for a project
   manifest [ROOT]                Show migration manifest status
   menu                           Show the interactive menu
@@ -32,6 +32,9 @@ Environment:
   MIGRATION_ROOT   Default output directory for generated Compose projects
   DOCKER_BIN       Container runtime CLI (default: docker; podman planned)
   SDMF_PLATFORM    Platform override: synology | truenas | linux
+  SDMF_SETTLE_SECONDS
+                   Seconds a recreated container must stay up before the
+                   original is removed (default: 5)
 EOF
   exit 1
 }
@@ -175,22 +178,87 @@ validate_export() {
   printf 'Compose configuration is valid: %s\n' "$compose_file"
 }
 
+# True when the container is up and has not crashed or restarted since `up`.
+# A one-shot container that was not running before may also exit cleanly.
+replacement_healthy() {
+  local name=$1
+  local was_running=$2
+  local state exit_code restarts
+  sleep "${SDMF_SETTLE_SECONDS:-5}"
+  read -r state exit_code restarts < <("$DOCKER_BIN" inspect "$name" \
+    --format '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' 2>/dev/null) || return 1
+  if [[ "$state" = 'running' ]]; then
+    [[ "$restarts" -eq 0 ]]
+    return
+  fi
+  [[ "$was_running" != 'true' && "$state" = 'exited' && "$exit_code" -eq 0 ]]
+}
+
+# Put the original container back after a failed or interrupted recreate.
+restore_backup() {
+  local compose_file=$1
+  local name=$2
+  local backup=$3
+  local was_running=$4
+  printf 'Restoring the original container %s\n' "$name" >&2
+  compose -f "$compose_file" rm --stop --force >/dev/null 2>&1 || true
+  if "$DOCKER_BIN" inspect "$backup" --format '{{.Id}}' >/dev/null 2>&1; then
+    # Never -v: the failed replacement may share volumes with the original.
+    "$DOCKER_BIN" rm -f "$name" >/dev/null 2>&1 || true
+    "$DOCKER_BIN" rename "$backup" "$name" \
+      || fail "Could not rename the original container back; it still exists as $backup"
+  fi
+  if [[ "$was_running" = 'true' ]]; then
+    "$DOCKER_BIN" start "$name" >/dev/null \
+      || fail "The original container $name was restored but did not start"
+  fi
+}
+
 recreate_export() {
   local root=${1:-}
   local name=${2:-}
   [[ -n "$root" ]] || root=$(prompt_default 'Migration output root' "$DEFAULT_MIGRATION_ROOT")
   [[ -n "$name" ]] || name=$(prompt_required 'Container name')
-  local compose_file logger
+  local compose_file logger was_running auto_remove project backup
   compose_file=$(compose_file_for "$root" "$name")
   [[ -f "$compose_file" ]] || fail "Generated Compose file not found: $compose_file"
   compose -f "$compose_file" config >/dev/null || fail "Generated Compose configuration is invalid"
   logger=$("$DOCKER_BIN" inspect "$name" --format '{{.HostConfig.LogConfig.Type}}') || fail "Container not found: $name"
+  was_running=$("$DOCKER_BIN" inspect "$name" --format '{{.State.Running}}')
+  auto_remove=$("$DOCKER_BIN" inspect "$name" --format '{{.HostConfig.AutoRemove}}')
+  project=$("$DOCKER_BIN" inspect "$name" --format '{{index .Config.Labels "com.docker.compose.project"}}')
+  backup="${name}.sdmf-backup"
+  [[ "$auto_remove" != 'true' ]] \
+    || fail "$name was created with --rm: stopping it deletes it and its anonymous volumes, so it cannot be rolled back. Migrate it manually"
+  if "$DOCKER_BIN" inspect "$backup" --format '{{.Id}}' >/dev/null 2>&1; then
+    fail "Backup container $backup already exists; review and remove or rename it first"
+  fi
   printf 'Container %s currently uses logger: %s\n' "$name" "$logger"
-  printf 'This stops and removes the existing container record, not bind-mounted folders or named volumes.\n'
+  printf 'This replaces the existing container record, not bind-mounted folders or named volumes.\n'
+  printf 'The original is kept as %s until the replacement runs, and restored if it does not.\n' "$backup"
   confirm_word 'RECREATE'
-  "$DOCKER_BIN" stop "$name"
-  "$DOCKER_BIN" rm "$name"
-  compose -f "$compose_file" up -d --force-recreate
+
+  # Already migrated: Compose owns this container and would treat a renamed
+  # copy as its own service container, so let it do the replacement.
+  if [[ "$project" = "$name" ]]; then
+    compose -f "$compose_file" up -d --force-recreate
+    return
+  fi
+
+  trap 'trap - INT TERM; restore_backup "$compose_file" "$name" "$backup" "$was_running"; exit 130' INT TERM
+  if ! "$DOCKER_BIN" stop "$name" || ! "$DOCKER_BIN" rename "$name" "$backup"; then
+    trap - INT TERM
+    [[ "$was_running" != 'true' ]] || "$DOCKER_BIN" start "$name" >/dev/null || true
+    fail "Could not set the original container aside; it was not removed"
+  fi
+  if compose -f "$compose_file" up -d --force-recreate && replacement_healthy "$name" "$was_running"; then
+    trap - INT TERM
+    "$DOCKER_BIN" rm "$backup"
+    return
+  fi
+  trap - INT TERM
+  restore_backup "$compose_file" "$name" "$backup" "$was_running"
+  fail "The replacement for $name did not start or stay running; the original container was restored"
 }
 
 compose_recreate() {
