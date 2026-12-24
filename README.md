@@ -14,10 +14,15 @@ Safely migrate existing Docker containers — created by a vendor UI, `docker
 run`, or other tooling — into reviewed, per-container **Docker Compose**
 projects, without data loss.
 
-Generated output is a standard `docker-compose.yml` + `.env` per container,
-laid out as one directory per stack. That layout drops straight into
-Compose-aware managers such as **Dockge**, **dockhand**, **Arcane**,
-**Komodo**, and plain `docker compose` on the CLI.
+Generated output is a standard Compose file and a private env file per
+container (`<name>/<name>.docker-compose.yml` and `<name>/<name>.env`), one
+directory per stack. On the CLI, pass the file explicitly:
+`docker compose -f <name>.docker-compose.yml up -d`. Tools that look for a
+default file name, such as Compose itself without `-f` and managers like
+**Dockge**, **dockhand**, **Arcane**, or **Komodo**, may need the Compose
+file renamed to `compose.yaml`; keep the `.env` file name unchanged, because
+the Compose file refers to it. Do that after `sdmf recreate`, which looks for
+the generated name.
 
 > Generated files are **candidates for review**, not blind automation. The
 > tool never overwrites a file you have edited without producing a

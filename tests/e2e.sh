@@ -115,7 +115,7 @@ printf 'Platform detection verified (synology, truenas override, linux default)\
 # Inventory: the tool must show the db logger and compose status on a REAL daemon.
 listing=$("$repo_dir/sdmf" list)
 [[ "$listing" == *'e2e-app'* ]] || fail 'inventory missing e2e-app'
-printf '%s\n' "$listing" | grep -Fq 'db' || fail 'db logger absent from inventory'
+grep -Fq 'db' <<< "$listing" || fail 'db logger absent from inventory'
 [[ "$listing" == *'maybe_managed_by_portainer'* ]] || fail 'portainer container not flagged'
 [[ "$listing" == *'e2e-priv'*'network namespace'*'e2e-vpn'* ]] \
   || fail 'network dependency hint missing from inventory'
@@ -158,7 +158,8 @@ printf 'RECREATE\n' | "$repo_dir/sdmf" recreate "$stacks" e2e-app >/dev/null
   || fail 'named volume data lost during migration'
 [[ "$(docker exec e2e-app /bin/busybox cat /bind/canary.txt)" = 'bind-canary-123' ]] \
   || fail 'bind mount data lost during migration'
-docker inspect e2e-app --format '{{.Config.Env}}' | grep -Fq 'E2E_SECRET=topsecret' \
+app_env=$(docker inspect e2e-app --format '{{.Config.Env}}')
+grep -Fq 'E2E_SECRET=topsecret' <<< "$app_env" \
   || fail 'environment not preserved during migration'
 printf 'MIGRATION VERIFIED: logger=local, Compose-managed, volumes intact, env preserved\n'
 
