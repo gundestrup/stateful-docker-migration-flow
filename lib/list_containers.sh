@@ -91,6 +91,22 @@ manifest_conversion_for() {
   fi
 }
 
+manifest_netdep_for() {
+  local name="$1"
+  if [[ -n "$manifest_file" ]] && [[ -f "$manifest_file" ]]; then
+    jq -r --arg name "$name" '.containers[$name].network_dependency // empty' "$manifest_file" 2>/dev/null || true
+  fi
+}
+
+# A container that failed conversion is not offered again by --next: retrying it
+# every run would block all remaining containers. export-all retries it.
+needs_conversion() {
+  case "$(manifest_conversion_for "$1")" in
+    written|already-converted|candidate-generated|updated|pending-compose-recreate|conversion-failed) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 manifest_output_dir_for() {
   local name=$1
   if [[ "$container_dirs" = 'true' ]]; then
@@ -201,6 +217,11 @@ for c in "${containers[@]}"; do
     netdep=${network_mode#container:}
     resolved=$("$DOCKER_BIN" inspect "$netdep" --format '{{.Name}}' 2>/dev/null || true)
     resolved=${resolved#/}
+    if [[ -z "$resolved" ]]; then
+      # The dependency was already recreated, so its recorded ID is gone. An
+      # earlier run stored its name in the manifest.
+      resolved=$(manifest_netdep_for "${container_info%% *}")
+    fi
     [[ -n "$resolved" && "$resolved" != *' '* ]] && netdep=$resolved
   fi
   netdep_names+=("${container_info%% *}")
@@ -315,10 +336,7 @@ if [[ -n "$compose_dir" ]]; then
     # that do not have generated Compose output or a pending manual recreate yet.
     for index in "${!container_names[@]}"; do
       [[ "${container_loggers[$index]}" = 'db' ]] || continue
-      next_conversion=$(manifest_conversion_for "${container_names[$index]}")
-      case "$next_conversion" in
-        written|already-converted|candidate-generated|updated|pending-compose-recreate) continue ;;
-      esac
+      needs_conversion "${container_names[$index]}" || continue
       next_index=$index
       break
     done
@@ -328,10 +346,7 @@ if [[ -n "$compose_dir" ]]; then
     if [[ -z "$next_index" ]]; then
       for index in "${!container_names[@]}"; do
         [[ "${container_locations[$index]}" = "$NOT_COMPOSE" ]] || continue
-        next_conversion=$(manifest_conversion_for "${container_names[$index]}")
-        case "$next_conversion" in
-          written|already-converted|candidate-generated|updated|pending-compose-recreate) continue ;;
-        esac
+        needs_conversion "${container_names[$index]}" || continue
         is_dep_target='false'
         for other in "${!container_names[@]}"; do
           [[ "$other" != "$index" ]] || continue
@@ -348,18 +363,20 @@ if [[ -n "$compose_dir" ]]; then
     if [[ -z "$next_index" ]]; then
       for index in "${!container_names[@]}"; do
         [[ "${container_locations[$index]}" = "$NOT_COMPOSE" ]] || continue
-        next_conversion=$(manifest_conversion_for "${container_names[$index]}")
-        case "$next_conversion" in
-          written|already-converted|candidate-generated|updated|pending-compose-recreate) continue ;;
-        esac
+        needs_conversion "${container_names[$index]}" || continue
         next_index=$index
         break
       done
     fi
 
     if [[ -z "$next_index" ]]; then
+      failed_names=()
       for index in "${!container_names[@]}"; do
         conversion='updated'
+        if [[ "$(manifest_conversion_for "${container_names[$index]}")" = 'conversion-failed' ]]; then
+          conversion='conversion-failed'
+          failed_names+=("${container_names[$index]}")
+        fi
         manifest_output_dir=''
         if [[ "${container_locations[$index]}" != "$NOT_COMPOSE" ]]; then
           conversion='compose-managed'
@@ -370,16 +387,21 @@ if [[ -n "$compose_dir" ]]; then
           "${container_loggers[$index]}" "$conversion" "$manifest_output_dir" \
           "$(netdep_for "${container_names[$index]}")"
       done
-      echo "No containers still need Compose conversion."
       printf 'Manifest updated: %s\n' "$manifest_file"
+      if [[ "${#failed_names[@]}" -gt 0 ]]; then
+        printf 'Conversion failed earlier for: %s\n' "${failed_names[*]}" >&2
+        fail "resolve the reported problem, then run export-all to retry"
+      fi
+      echo "No containers still need Compose conversion."
       exit 0
     fi
 
     if [[ "${container_locations[$next_index]}" != "$NOT_COMPOSE" ]]; then
       for index in "${!container_names[@]}"; do
-        conversion='updated'
+        # Only one container is handled per run; the others keep their state.
+        conversion=$(manifest_conversion_for "${container_names[$index]}")
+        conversion=${conversion:-pending}
         manifest_output_dir=''
-        [[ "${container_loggers[$index]}" = 'db' ]] && conversion='pending'
         if [[ "${container_locations[$index]}" != "$NOT_COMPOSE" ]]; then
           conversion='compose-managed'
         else
@@ -406,6 +428,7 @@ if [[ -n "$compose_dir" ]]; then
     fi
   fi
 
+  failed_names=()
   for index in "${!container_names[@]}"; do
     container=${container_names[$index]}
     raw_location=${container_locations[$index]}
@@ -432,17 +455,26 @@ if [[ -n "$compose_dir" ]]; then
     status_temp=$(mktemp "${output_dir}/.conversion-status.XXXXXX")
     "$DOCKER_BIN" inspect "$container" > "$inspect_temp"
     conversion='conversion-failed'
-    if "${SCRIPT_DIR}/export_to_compose.sh" "${converter_args[@]}" \
+    container_args=(${converter_args[@]+"${converter_args[@]}"})
+    netdep=$(netdep_for "$container")
+    # A bare 64-hex ID means the dependency could not be resolved to a name.
+    if [[ -n "$netdep" ]] && ! sdmf_is_container_id "$netdep"; then
+      container_args+=(--network-container "$netdep")
+    fi
+    if "${SCRIPT_DIR}/export_to_compose.sh" ${container_args[@]+"${container_args[@]}"} \
       --status-file "$status_temp" "$inspect_temp" "$output_dir"; then
       conversion=$(cat "$status_temp")
     else
       printf 'Conversion failed for %s\n' "$container" >&2
     fi
     rm -f "$inspect_temp" "$status_temp"
-    record_manifest "$container" "$raw_location" "$logger" "$conversion" "$output_dir" "$(netdep_for "$container")"
-    [[ "$conversion" != 'conversion-failed' ]] || exit 1
+    record_manifest "$container" "$raw_location" "$logger" "$conversion" "$output_dir" "$netdep"
+    [[ "$conversion" != 'conversion-failed' ]] || failed_names+=("$container")
   done
   printf 'Manifest updated: %s\n' "$manifest_file"
+  if [[ "${#failed_names[@]}" -gt 0 ]]; then
+    fail "conversion failed for: ${failed_names[*]}"
+  fi
 elif [[ -n "$target_container" ]] && [[ ${#docker_managed[@]} -eq 0 ]]; then
   echo "Container is already Compose-managed or was not found."
 fi

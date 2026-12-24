@@ -20,6 +20,7 @@ directly on a NAS.
 | `sdmf` | Menu + non-interactive entry point (`doctor`, `list`, `next`, `export-all`, `validate`, `recreate`, `compose-recreate`, `manifest`) — the only root-level executable |
 | `lib/list_containers.sh` | Inventory table, export orchestration, manifest (`compose-export-manifest.json`) |
 | `lib/export_to_compose.sh` | `docker inspect` / Synology-JSON → Compose + env converter |
+| `lib/inspect_to_export.jq` | `docker inspect` → canonical record normalizer used by the converter |
 | `lib/container_recreate.sh` | Best-effort `docker run` hint (secrets redacted, args shell-escaped) |
 | `lib/platform.sh` | Platform detection (`SDMF_PLATFORM`) + runtime/Compose abstraction (`DOCKER_BIN`) |
 
@@ -38,6 +39,7 @@ docker run --rm -v "$PWD:/workspace:ro" sdmf-tests
 # End-to-end suite (real dockerd in dind; needs --privileged)
 docker build -t sdmf-e2e-tests -f tests/Dockerfile.e2e .
 docker run --rm --privileged -v "$PWD:/workspace:ro" sdmf-e2e-tests
+docker run --rm --privileged -v "$PWD:/workspace:ro" sdmf-e2e-tests bash tests/e2e_fidelity.sh
 
 # Regression suite with Bash line coverage (cobertura XML → coverage/)
 mkdir -p coverage
@@ -78,18 +80,28 @@ markdownlint-cli2
 - Existing output is never overwritten: identical → `Already converted`;
   differing → `*.generated` candidates + diff (unless `--force`).
 - `recreate` requires a typed `RECREATE`, re-validates with
-  `compose config`, then `docker stop` → `docker rm` (never `-v`) →
-  `compose up -d --force-recreate`. Aborted confirmation touches nothing.
+  `compose config`, then `docker stop` → `docker rename` to
+  `<name>.sdmf-backup` → `compose up -d --force-recreate`. The original is
+  removed (`docker rm`, never `-v`) only once the replacement stays up;
+  otherwise it is restored. `--rm` containers are refused. Aborted
+  confirmation touches nothing.
+- Values are literal: `$` is written as `$$` in Compose and env values are
+  quoted. Settings that cannot be converted produce a `WARNING:` and a
+  `# REVIEW:` comment — never dropped silently.
 - Containers flagged `maybe_managed_by_portainer` (compose labels but no
   project file on disk) are never converted.
 - `network_mode: container:X` dependencies get a `NOTE:` in the listing,
   a `network_dependency` manifest entry, and `--next` exports the
-  dependency target before its dependents.
+  dependency target before its dependents. Compose gets the dependency's
+  *name*: the ID Docker records dies when the dependency is recreated.
 - Daemon-generated defaults must not freeze into output: container-id
   hostname, `runc` runtime, `private` ipc/cgroup modes are skipped.
 
 ## Gotchas
 
+- When the converter learns a new setting, add it to the fixture *and* the
+  `snapshot` function in `tests/e2e_fidelity.sh`, which compares
+  `docker inspect` before and after a real migration.
 - `tests/run.sh` mocks the `docker` CLI function — inspect `--format`
   strings are matched literally; new inspect calls need new mock
   branches *before* the `MOCK_LIST_MODE` branches.

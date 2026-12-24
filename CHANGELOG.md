@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Fixed
+
+- Values containing `$`, `#`, quotes, or spaces now survive migration.
+  Compose previously expanded or stripped them in environment values,
+  commands, labels, and healthchecks. Existing exports that contained such
+  values show up as `*.generated` candidates on the next run.
+- Multi-line command, entrypoint, and healthcheck arguments are no longer
+  split at each newline, and `CMD` healthchecks keep their `CMD` prefix.
+- `recreate` keeps the original container until its replacement stays up and
+  restores it on failure or interrupt. It refuses `--rm` containers.
+- `network_mode: container:X` containers can be migrated: the dependency is
+  referenced by name instead of a stale ID, and no hostname is emitted.
+- Static IPs, network aliases, links, `--tmpfs`, `--init`, CPU, PID, swap and
+  memory-reservation limits, GPU requests, SELinux and propagation mount
+  options are preserved. Unsupported settings are reported.
+- Environment names such as `discovery.type` are accepted, and one failed
+  conversion no longer stops `export-all` or blocks `next`.
+- `next` no longer marks unexported containers as `updated` when it reports a
+  Compose-managed container on a removed logger.
+
+### Added
+
+- `tests/e2e_fidelity.sh`: before/after migration test on a real `dockerd`.
+
 ### Changed
 
 - Updated the privileged end-to-end test image from Docker 28 to Docker 29.

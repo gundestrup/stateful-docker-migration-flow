@@ -177,7 +177,7 @@ next_out=$("$repo_dir/sdmf" next "$stacks")
 [[ "$next_out" == *"$stacks/e2e-priv"* ]] || fail 'dependent container not selected'
 priv_mode=$(docker inspect e2e-priv --format '{{.HostConfig.NetworkMode}}')
 [[ "$priv_mode" == container:* ]] || fail "unexpected e2e-priv network mode: $priv_mode"
-grep -Fq "network_mode: \"$priv_mode\"" "$stacks/e2e-priv/e2e-priv.docker-compose.yml" \
+grep -Fq 'network_mode: "container:e2e-vpn"' "$stacks/e2e-priv/e2e-priv.docker-compose.yml" \
   || fail 'shared network namespace not preserved in generated Compose'
 jq -e '.containers["e2e-priv"].network_dependency == "e2e-vpn"' \
   "$stacks/compose-export-manifest.json" >/dev/null \

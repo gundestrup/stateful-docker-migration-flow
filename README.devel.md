@@ -17,6 +17,7 @@ docker run --rm -v "$PWD:/workspace:ro" sdmf-tests
 # End-to-end suite (real dockerd in dind; needs --privileged)
 docker build -t sdmf-e2e-tests -f tests/Dockerfile.e2e .
 docker run --rm --privileged -v "$PWD:/workspace:ro" sdmf-e2e-tests
+docker run --rm --privileged -v "$PWD:/workspace:ro" sdmf-e2e-tests bash tests/e2e_fidelity.sh
 
 # Lint / static analysis
 bash -n lib/*.sh tests/*.sh sdmf
@@ -120,7 +121,7 @@ pass normalizes any supported export into one canonical record; the
 emitter consumes only that shape. Today two inputs exist:
 
 - `docker inspect` JSON → rewritten by the `docker_inspect_to_export` jq
-  function (detected via `has("Config") and has("HostConfig")`)
+  function in `lib/inspect_to_export.jq` (detected via `has("Config") and has("HostConfig")`)
 - Synology Container Manager export → already in record shape, passed
   through unchanged
 
@@ -148,12 +149,13 @@ Required fields: `name`, `image`. Everything else is optional.
 | Command | `cmd`/`cmd_v2`, `entrypoint`, `env_variables[]` (`key`/`value`) |
 | TTY/user | `tty`, `stdin_open`, `user`, `working_dir`, `hostname`, `domainname` |
 | Restart | `enable_restart_policy`, `restart_policy`, `restart_maximum_retry_count` |
-| Network | `network_mode` (`bridge`/`host`/`none`/`service:X`/`container:X`/name), `use_host_network`, `network[].name`, `port_bindings[]` (`container_port`, `host_port`, `host_ip`, `type`), `dns`, `dns_search`, `extra_hosts`, `links` |
-| Storage | `volume_bindings[]` (`host_volume_file`, `mount_point`, `type` `ro`/`rw`, `named_volume`, `anonymous_volume`, `absolute_host_path`), `tmpfs[]`, `storage_opt` |
+| Network | `network_mode` (`bridge`/`host`/`none`/`service:X`/`container:X`/name), `use_host_network`, `network[]` (`name`, `ipv4_address`, `ipv6_address`, `link_local_ips`, `aliases`), `port_bindings[]` (`container_port`, `host_port`, `host_ip`, `type`), `dns`, `dns_search`, `extra_hosts`, `links` |
+| Storage | `volume_bindings[]` (`host_volume_file`, `mount_point`, `type` `ro`/`rw`, `options[]`, `named_volume`, `anonymous_volume`, `absolute_host_path`), `tmpfs[]`, `storage_opt` |
 | Security | `CapAdd`, `CapDrop`, `security_opt`, `privileged`, `devices[]`, `group_add`, `ulimits[]`, `sysctls`, `read_only`, `oom_kill_disable` |
 | Namespaces | `runtime`, `uts`, `ipc`, `pid`, `cgroupns`, `userns` |
 | Health | `healthcheck` (`Test`, `Interval`, `Timeout`, `StartPeriod`, `Retries`), `stop_signal`, `stop_timeout` |
-| Meta | `labels`, `memory_limit`, `shm_size`, `cpu_priority`, `inspect_source` |
+| Resources | `settings` (Compose keys copied as-is, e.g. `cpus`, `init`, `pids_limit`), `gpu_devices[]` |
+| Meta | `unsupported[]` (reported, not converted), `labels`, `memory_limit`, `shm_size`, `cpu_priority`, `inspect_source` |
 
 Notes on semantics the emitter relies on:
 
@@ -192,8 +194,9 @@ Do not weaken these — they are the product (full rationale in
 - Env values only in mode-`600` files — never stdout, logs, manifest.
 - No overwrite of differing output without `--force`; identical output
   reports `Already converted`.
-- `recreate` needs typed `RECREATE`, re-validates, `docker rm` without
-  `-v`, and an aborted confirmation touches nothing.
+- `recreate` needs typed `RECREATE`, re-validates, keeps the original until
+  the replacement stays up, uses `docker rm` without `-v`, and an aborted
+  confirmation touches nothing.
 - `maybe_managed_by_portainer` containers are never converted.
 - `container:X` dependencies export before dependents.
 - Daemon-generated defaults (container-id hostname, `runc`, `private`

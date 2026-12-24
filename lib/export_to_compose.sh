@@ -7,7 +7,7 @@ readonly SCRIPT_DIR
 . "${SCRIPT_DIR}/platform.sh"
 
 usage() {
-  echo "Usage: $0 [--force] [--fresh-anonymous-volumes] [--status-file PATH] [--volume-root PATH] EXPORT_OR_INSPECT.json [OUTPUT_DIR]" >&2
+  echo "Usage: $0 [--force] [--fresh-anonymous-volumes] [--status-file PATH] [--volume-root PATH] [--network-container NAME] EXPORT_OR_INSPECT.json [OUTPUT_DIR]" >&2
   echo "Accepts a 'docker inspect' JSON file or a Synology Container Manager export." >&2
   echo "Existing output is compared; differing candidates are saved as .generated unless --force is used." >&2
   exit 1
@@ -18,13 +18,43 @@ fail() {
   exit 1
 }
 
+# Compose interpolates $ in every value (never in mapping keys), so a literal
+# $ must be written as $$ or `compose config` silently rewrites it.
 yaml_string() {
+  jq -n --arg value "$1" '$value | gsub("\\$"; "$$")'
+}
+
+yaml_key() {
   jq -n --arg value "$1" '$value'
+}
+
+# Read a JSON array on stdin and print one YAML-safe quoted scalar per line.
+# Items stay JSON-encoded so embedded newlines cannot split an argument.
+yaml_items() {
+  jq -r '.[]? | tostring | gsub("\\$"; "$$") | tojson'
+}
+
+# Quote a value for a Compose env file. Single quotes are fully literal, but
+# older Compose releases cannot escape a quote inside them (and a trailing
+# backslash is ambiguous); those values need double quotes with escapes.
+env_value_quoted() {
+  local value="$1"
+  if [[ "$value" != *[!A-Za-z0-9_./:@%+,=-]* ]]; then
+    printf '%s' "$value"
+  elif [[ "$value" = *"'"* ]] || [[ "$value" = *\\ ]]; then
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//\$/\\\$}
+    printf '"%s"' "$value"
+  else
+    printf "'%s'" "$value"
+  fi
 }
 
 force='false'
 fresh_anonymous_volumes='false'
 status_file=''
+network_container=''
 volume_root=$(sdmf_default_volume_root)
 positional=()
 while [[ "$#" -gt 0 ]]; do
@@ -49,6 +79,12 @@ while [[ "$#" -gt 0 ]]; do
       volume_root=$1
       shift
       ;;
+    --network-container)
+      shift
+      [[ "${1:-}" != '' ]] || fail "--network-container requires a container name"
+      network_container=$1
+      shift
+      ;;
     -*)
       usage
       ;;
@@ -69,74 +105,7 @@ output_dir=${positional[1]:-$(dirname "$input")}
 mkdir -p "$output_dir" || fail "Could not create output directory: $output_dir"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 
-record=$(jq '
-  def docker_inspect_to_export:
-    {
-      name: (.Name | ltrimstr("/")),
-      container_id: ((.Id // "") | .[0:12]),
-      image: .Config.Image,
-      cmd: .Config.Cmd,
-      entrypoint: .Config.Entrypoint,
-      enable_restart_policy: ((.HostConfig.RestartPolicy.Name // "no") != "no"),
-      restart_policy: (.HostConfig.RestartPolicy.Name // "no"),
-      restart_maximum_retry_count: (.HostConfig.RestartPolicy.MaximumRetryCount // 0),
-      network_mode: (if .HostConfig.NetworkMode == "default" and ((.NetworkSettings.Networks // {}) | keys) == ["bridge"] then "bridge" else .HostConfig.NetworkMode end),
-      use_host_network: (.HostConfig.NetworkMode == "host"),
-      network: ((.NetworkSettings.Networks // {}) | keys | map({name: .})),
-      env_variables: ((.Config.Env // []) | map(if contains("=") then {key: split("=")[0], value: sub("^[^=]*="; "")} else {key: ., value: ""} end)),
-      port_bindings: (((.HostConfig.PortBindings // {}) | to_entries | map(. as $entry | (.value // [{}]) | map({
-          container_port: ($entry.key | split("/")[0] | tonumber),
-          type: ($entry.key | split("/")[1] // "tcp"),
-          host_port: (.HostPort // ""),
-          host_ip: (.HostIp // "")
-        }))) | add // []),
-      volume_bindings: ((.Mounts // []) | map(select(.Type != "tmpfs") | {
-          host_volume_file: (if .Type == "volume" then .Name else .Source end),
-          named_volume: (.Type == "volume"),
-          anonymous_volume: (.Type == "volume" and (.Name | test("^[0-9a-f]{64}$"))),
-          absolute_host_path: (.Type == "bind"),
-          mount_point: .Destination,
-          type: (if .RW == false then "ro" else "rw" end)
-        })),
-      tmpfs: ((.Mounts // []) | map(select(.Type == "tmpfs") | .Destination + (if .RW == false then ":ro" else "" end))),
-      labels: (.Config.Labels // {}),
-      CapAdd: (.HostConfig.CapAdd // []),
-      CapDrop: (.HostConfig.CapDrop // []),
-      devices: ((.HostConfig.Devices // []) | map({path_on_host: .PathOnHost, path_in_container: .PathInContainer, cgroup_permissions: .CgroupPermissions})),
-      privileged: (.HostConfig.Privileged // false),
-      tty: (.Config.Tty // false),
-      stdin_open: (.Config.OpenStdin // false),
-      hostname: (.Config.Hostname // ""),
-      domainname: (.Config.Domainname // ""),
-      user: (.Config.User // ""),
-      working_dir: (.Config.WorkingDir // ""),
-      memory_limit: (.HostConfig.Memory // 0),
-      shm_size: (.HostConfig.ShmSize // null),
-      read_only: (.HostConfig.ReadonlyRootfs // false),
-      oom_kill_disable: (.HostConfig.OomKillDisable // null),
-      runtime: (.HostConfig.Runtime // null),
-      uts: (.HostConfig.UtsMode // null),
-      ipc: (.HostConfig.IpcMode // null),
-      pid: (.HostConfig.PidMode // null),
-      cgroupns: (.HostConfig.CgroupnsMode // null),
-      userns: (.HostConfig.UsernsMode // null),
-      stop_signal: (.Config.StopSignal // null),
-      stop_timeout: (.Config.StopTimeout // null),
-      healthcheck: (.Config.Healthcheck // null),
-      security_opt: (.HostConfig.SecurityOpt // []),
-      dns: (.HostConfig.Dns // []),
-      dns_search: (.HostConfig.DnsSearch // []),
-      extra_hosts: (.HostConfig.ExtraHosts // []),
-      group_add: (.HostConfig.GroupAdd // []),
-      links: (.HostConfig.Links // []),
-      sysctls: (.HostConfig.Sysctls // {}),
-      storage_opt: (.HostConfig.StorageOpt // {}),
-      ulimits: ((.HostConfig.Ulimits // []) | map({name: .Name, soft: .Soft, hard: .Hard})),
-      inspect_source: true
-    };
-  (if type == "array" then .[0] else . end)
-  | if has("Config") and has("HostConfig") then docker_inspect_to_export else . end
-' "$input") || fail "Invalid JSON export"
+record=$(jq -f "${SCRIPT_DIR}/inspect_to_export.jq" "$input") || fail "Invalid JSON export"
 name=$(printf '%s\n' "$record" | jq -r '.name // .Name // empty')
 image=$(printf '%s\n' "$record" | jq -r '.image // .Image // empty')
 [[ -n "$name" ]] || fail "Export does not contain a container name"
@@ -151,6 +120,21 @@ cleanup() {
   rm -f "$compose_temp" "$env_temp"
 }
 trap cleanup EXIT
+
+# Settings without a Compose equivalent are listed in the file and on stderr:
+# losing one silently would look like a complete migration.
+unsupported=$(printf '%s\n' "$record" | jq -r '.unsupported[]?')
+network_mode=$(printf '%s\n' "$record" | jq -r '.network_mode // empty')
+if [[ "$network_mode" = container:* ]]; then
+  # Docker stores the dependency's container ID, which stops existing as soon
+  # as that container is recreated; only its name survives a migration.
+  if [[ -n "$network_container" ]]; then
+    network_mode="container:${network_container}"
+  elif sdmf_is_container_id "${network_mode#container:}"; then
+    unsupported="${unsupported:+${unsupported}$'\n'}network_mode refers to a container ID; replace it with the container name"
+  fi
+fi
+uts_mode=$(printf '%s\n' "$record" | jq -r '.uts // empty')
 volume_names=''
 outputs_exist='false'
 if [[ -e "$compose_file" ]] || [[ -e "$env_file" ]]; then
@@ -158,9 +142,13 @@ if [[ -e "$compose_file" ]] || [[ -e "$env_file" ]]; then
 fi
 
 {
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    printf '# REVIEW: not converted: %s\n' "$item"
+  done <<< "$unsupported"
   printf 'name: %s\n' "$(yaml_string "$name")"
   printf 'services:\n'
-  printf '  %s:\n' "$(yaml_string "$name")"
+  printf '  %s:\n' "$(yaml_key "$name")"
   printf '    image: %s\n' "$(yaml_string "$image")"
   printf '    container_name: %s\n' "$(yaml_string "$name")"
 
@@ -204,7 +192,10 @@ fi
       # the auto-assigned hostname (a container-id prefix), the default
       # runc runtime, and the default private ipc/cgroup namespace modes.
       case "$field" in
-        hostname)
+        hostname|domainname)
+          # A shared network or host UTS namespace brings its own hostname;
+          # Docker rejects a container that sets one as well.
+          [[ "$network_mode" = container:* || "$uts_mode" = 'host' ]] && continue
           [[ "$value" == "$(printf '%s\n' "$record" | jq -r '.container_id // empty')" ]] && continue
           ;;
         runtime) [[ "$value" = 'runc' || "$value" = io.containerd.runc.* ]] && continue ;;
@@ -233,24 +224,40 @@ fi
   entrypoint_type=$(printf '%s\n' "$entrypoint_json" | jq -r 'type')
   if [[ "$entrypoint_type" = 'array' ]]; then
     printf '    entrypoint:\n'
-    while IFS= read -r entrypoint_arg; do
-      printf '      - %s\n' "$(yaml_string "$entrypoint_arg")"
-    done < <(printf '%s\n' "$entrypoint_json" | jq -r '.[] | tostring')
+    while IFS= read -r item; do
+      printf '      - %s\n' "$item"
+    done < <(printf '%s\n' "$entrypoint_json" | yaml_items)
   elif [[ "$entrypoint_type" != 'null' ]] && [[ "$entrypoint_json" != '""' ]]; then
-    printf '    entrypoint: %s\n' "$entrypoint_json"
+    printf '    entrypoint: %s\n' "$(yaml_string "$(printf '%s\n' "$entrypoint_json" | jq -r '.')")"
   fi
 
   for list_field in dns dns_search extra_hosts security_opt group_add tmpfs links; do
     if [[ "$(printf '%s\n' "$record" | jq -r --arg field "$list_field" '.[$field] | length')" -gt 0 ]]; then
-      printf '    %s:\n' "$list_field"
+      # `links` can only name services in this file; the linked container lives
+      # outside it, which is what `external_links` is for.
+      compose_field=$list_field
+      [[ "$list_field" != 'links' ]] || compose_field='external_links'
+      printf '    %s:\n' "$compose_field"
       while IFS= read -r item; do
-        [[ -n "$item" ]] || continue
-        printf '      - %s\n' "$(yaml_string "$item")"
-      done < <(printf '%s\n' "$record" | jq -r --arg field "$list_field" '.[$field][]? | tostring')
+        printf '      - %s\n' "$item"
+      done < <(printf '%s\n' "$record" | jq -c --arg field "$list_field" '.[$field]' | yaml_items)
     fi
   done
 
-  network_mode=$(printf '%s\n' "$record" | jq -r '.network_mode // empty')
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    printf '    %s\n' "$item"
+  done < <(printf '%s\n' "$record" | jq -r --arg network_mode "$network_mode" '
+    (.settings // {}) | to_entries[]
+    | select(.key != "mac_address" or ($network_mode | startswith("container:") | not))
+    | "\(.key): \(.value | walk(if type == "string" then gsub("\\$"; "$$") else . end) | tojson)"')
+  if [[ "$(printf '%s\n' "$record" | jq -r '.gpu_devices | length')" -gt 0 ]]; then
+    printf '    deploy:\n      resources:\n        reservations:\n          devices:\n'
+    while IFS= read -r item; do
+      printf '            - %s\n' "$item"
+    done < <(printf '%s\n' "$record" | jq -c '.gpu_devices[]')
+  fi
+
   network_names=''
   host_network='false'
   if [[ "$(printf '%s\n' "$record" | jq -r '.use_host_network // false')" = 'true' ]] || [[ "$network_mode" = 'host' ]]; then
@@ -267,7 +274,11 @@ fi
       printf '    networks:\n'
       while IFS= read -r network_name; do
         [[ -n "$network_name" ]] || continue
-        printf '      - %s\n' "$(yaml_string "$network_name")"
+        network_options=$(printf '%s\n' "$record" | jq -c --arg name "$network_name" '
+          [.network[]? | select((.name // .Name) == $name)] | .[0] // {}
+          | {ipv4_address, ipv6_address, link_local_ips, aliases}
+          | with_entries(select(.value != null and .value != "" and .value != []))')
+        printf '      %s: %s\n' "$(yaml_key "$network_name")" "$network_options"
       done <<< "$network_names"
     fi
   fi
@@ -299,7 +310,7 @@ fi
     while IFS= read -r binding; do
       host_path=$(printf '%s\n' "$binding" | jq -r '.host_volume_file // empty')
       container_path=$(printf '%s\n' "$binding" | jq -r '.mount_point // empty')
-      access=$(printf '%s\n' "$binding" | jq -r '.type // "rw"')
+      access=$(printf '%s\n' "$binding" | jq -r '[.type // "rw"] + (.options // []) | join(",")')
       named_volume=$(printf '%s\n' "$binding" | jq -r '.named_volume // false')
       anonymous_volume=$(printf '%s\n' "$binding" | jq -r '(.anonymous_volume // (.named_volume == true and (.host_volume_file // "" | test("^[0-9a-f]{64}$"))))')
       absolute_host_path=$(printf '%s\n' "$binding" | jq -r '.absolute_host_path // false')
@@ -348,7 +359,7 @@ fi
     while IFS= read -r label; do
       key=$(printf '%s\n' "$label" | jq -r '.key')
       value=$(printf '%s\n' "$label" | jq -r '.value | tostring')
-      printf '      %s: %s\n' "$(yaml_string "$key")" "$(yaml_string "$value")"
+      printf '      %s: %s\n' "$(yaml_key "$key")" "$(yaml_string "$value")"
     done < <(printf '%s\n' "$record" | jq -c '.labels | to_entries[]?')
   fi
 
@@ -367,7 +378,7 @@ fi
       while IFS= read -r item; do
         key=$(printf '%s\n' "$item" | jq -r '.key')
         value=$(printf '%s\n' "$item" | jq -r '.value | tostring')
-        printf '      %s: %s\n' "$(yaml_string "$key")" "$(yaml_string "$value")"
+        printf '      %s: %s\n' "$(yaml_key "$key")" "$(yaml_string "$value")"
       done < <(printf '%s\n' "$record" | jq -c --arg field "$map_field" '.[$field] | to_entries[]?')
     fi
   done
@@ -378,7 +389,7 @@ fi
       limit_name=$(printf '%s\n' "$ulimit_entry" | jq -r '.name')
       soft_limit=$(printf '%s\n' "$ulimit_entry" | jq -r '.soft // empty')
       hard_limit=$(printf '%s\n' "$ulimit_entry" | jq -r '.hard // empty')
-      printf '      %s:\n' "$(yaml_string "$limit_name")"
+      printf '      %s:\n' "$(yaml_key "$limit_name")"
       [[ -n "$soft_limit" ]] && printf '        soft: %s\n' "$soft_limit"
       [[ -n "$hard_limit" ]] && printf '        hard: %s\n' "$hard_limit"
     done < <(printf '%s\n' "$record" | jq -c '.ulimits[]?')
@@ -395,9 +406,10 @@ fi
         ;;
       CMD)
         printf '      test:\n'
-        while IFS= read -r test_arg; do
-          printf '        - %s\n' "$(yaml_string "$test_arg")"
-        done < <(printf '%s\n' "$healthcheck" | jq -r '.Test[1:][]? | tostring')
+        printf '        - "CMD"\n'
+        while IFS= read -r item; do
+          printf '        - %s\n' "$item"
+        done < <(printf '%s\n' "$healthcheck" | jq -c '.Test[1:]' | yaml_items)
         ;;
       NONE)
         printf '      test: ["NONE"]\n'
@@ -422,11 +434,11 @@ fi
   command_type=$(printf '%s\n' "$command_json" | jq -r 'type')
   if [[ "$command_type" = 'array' ]]; then
     printf '    command:\n'
-    while IFS= read -r command_arg; do
-      printf '      - %s\n' "$(yaml_string "$command_arg")"
-    done < <(printf '%s\n' "$command_json" | jq -r '.[] | tostring')
+    while IFS= read -r item; do
+      printf '      - %s\n' "$item"
+    done < <(printf '%s\n' "$command_json" | yaml_items)
   elif [[ "$command_type" != 'null' ]] && [[ "$command_json" != '""' ]]; then
-    printf '    command: %s\n' "$command_json"
+    printf '    command: %s\n' "$(yaml_string "$(printf '%s\n' "$command_json" | jq -r '.')")"
   fi
 
   printf '    logging:\n      driver: local\n'
@@ -448,7 +460,7 @@ fi
     printf 'networks:\n'
     while IFS= read -r network_name; do
       [[ -n "$network_name" ]] || continue
-      printf '  %s:\n    external: true\n' "$(yaml_string "$network_name")"
+      printf '  %s:\n    external: true\n' "$(yaml_key "$network_name")"
     done <<< "$network_names"
   fi
 
@@ -456,7 +468,7 @@ fi
     printf 'volumes:\n'
     while IFS= read -r volume_name; do
       [[ -n "$volume_name" ]] || continue
-      printf '  %s:\n    external: true\n' "$(yaml_string "$volume_name")"
+      printf '  %s:\n    external: true\n' "$(yaml_key "$volume_name")"
     done <<< "$volume_names"
   fi
 } > "$compose_temp"
@@ -465,13 +477,18 @@ if [[ "$(printf '%s\n' "$record" | jq -r '.env_variables | length')" -gt 0 ]]; t
   while IFS= read -r env_entry; do
     env_key=$(printf '%s\n' "$env_entry" | jq -r '.key // .name // empty')
     env_value=$(printf '%s\n' "$env_entry" | jq -r '(.value // "") | tostring')
-    [[ "$env_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "Unsupported environment variable name: $env_key"
+    [[ "$env_key" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "Unsupported environment variable name: $env_key"
     if [[ "$env_value" == *$'\n'* ]] || [[ "$env_value" == *$'\r'* ]]; then
       fail "Environment variable $env_key contains a newline and needs manual review"
     fi
-    printf '%s=%s\n' "$env_key" "$env_value" >> "$env_temp"
+    printf '%s=%s\n' "$env_key" "$(env_value_quoted "$env_value")" >> "$env_temp"
   done < <(printf '%s\n' "$record" | jq -c '.env_variables[]?')
 fi
+
+while IFS= read -r item; do
+  [[ -n "$item" ]] || continue
+  printf 'WARNING: %s: not converted: %s\n' "$name" "$item" >&2
+done <<< "$unsupported"
 
 if [[ "$outputs_exist" = 'true' ]]; then
   command -v diff >/dev/null 2>&1 || fail "diff is required to compare existing Compose output"
