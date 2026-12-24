@@ -241,6 +241,8 @@ Generated Compose can be imported via *Install via YAML*.
 - `lib/list_containers.sh` — inventory table, export orchestration, manifest
 - `lib/export_to_compose.sh` — inspect/Synology-JSON → Compose + env
   converter
+- `lib/inspect_to_export.jq` — `docker inspect` normalizer used by the
+  converter
 - `lib/container_recreate.sh` — best-effort `docker run` hint generator
   (secrets redacted)
 - `lib/platform.sh` — platform detection and runtime/Compose abstraction

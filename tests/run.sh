@@ -13,10 +13,10 @@ docker() {
         printf 'example/test:1\n'
       elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.HostConfig.NetworkMode}}' ]]; then
         case "$2" in
-          net-dep-app) printf 'container:vpn-gw\n' ;;
+          net-dep-app) printf 'container:%s\n' "${MOCK_STALE_DEPENDENCY:-vpn-gw}" ;;
           *) printf 'bridge\n' ;;
         esac
-      elif [[ "$2" == *.sdmf-backup ]]; then
+      elif [[ "$2" = *.sdmf-backup ]]; then
         # The backup exists only between `rename` and `rm`/restore.
         [[ -e "$MOCK_DOCKER_LOG.backup" ]]
       elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.State.Running}}' ]]; then
@@ -28,6 +28,8 @@ docker() {
       elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}' ]]; then
         printf '%s\n' "${MOCK_REPLACEMENT_STATE:-running 0 0}"
       elif [[ "${3:-}" = '--format' ]] && [[ "${4:-}" = '{{.Name}}' ]]; then
+        # A recreated dependency no longer answers to its old ID.
+        [[ "$2" != "${MOCK_STALE_DEPENDENCY:-}" ]] || return 1
         printf '/%s\n' "$2"
       elif [[ "${3:-}" = '--format' ]] && [[ "${MOCK_LIST_MODE:-}" = 'true' ]]; then
         printf '/web %s local\n' "$COMPOSE_PATH"
@@ -72,6 +74,7 @@ docker() {
     stop|start|rm|rename)
       [[ -z "${MOCK_DOCKER_LOG:-}" ]] || printf '%s\n' "$*" >> "$MOCK_DOCKER_LOG"
       case "$*" in
+        stop*) [[ -z "${MOCK_STOP_FAILS:-}" ]] || return 1 ;;
         rename*.sdmf-backup) : > "$MOCK_DOCKER_LOG.backup" ;;
         rename*|rm*.sdmf-backup) rm -f "$MOCK_DOCKER_LOG.backup" ;;
       esac
@@ -269,13 +272,15 @@ network_id=$(printf 'b%.0s' {1..64})
 jq -n --arg id "$network_id" '[{Id:"c1b2c3d4e5f6",Name:"/literal",
   Config:{Image:"example/test:1",Hostname:"inherited",Cmd:["sh","-c","echo $A\nexit"],
     Healthcheck:{Test:["CMD","probe","$B"]},Env:["APOS=it\u0027s $5","HASH=a #b"]},
-  HostConfig:{NetworkMode:("container:"+$id),PublishAllPorts:true,NanoCpus:1500000000,
+  HostConfig:{NetworkMode:("container:"+$id),DeviceRequests:[{Count:-1,Capabilities:[["gpu"]]}],
+    Ulimits:[{Name:"nofile",Soft:1024,Hard:2048}],Sysctls:{"net.core.somaxconn":"512"},Dns:["192.0.2.1"],
+    PublishAllPorts:true,NanoCpus:1500000000,
     Mounts:[{Type:"tmpfs",Target:"/t",TmpfsOptions:{SizeBytes:1024,Mode:1023}}]},
   Mounts:[{Type:"tmpfs",Destination:"/t",RW:true}]}]' > "$literal_dir/inspect.json"
 literal_warnings=$("$repo_dir/lib/export_to_compose.sh" "$literal_dir/inspect.json" "$literal_dir" 2>&1 >/dev/null)
 literal_file="$literal_dir/literal.docker-compose.yml"
-[[ "$literal_warnings" == *'WARNING: literal: not converted: publish-all ports'* ]]
-[[ "$literal_warnings" == *'network_mode refers to a container ID'* ]]
+[[ "$literal_warnings" = *'WARNING: literal: not converted: publish-all ports'* ]]
+[[ "$literal_warnings" = *'network_mode refers to a container ID'* ]]
 grep -Fq '# REVIEW: not converted: publish-all ports' "$literal_file"
 # shellcheck disable=SC2016 # $$ is the escaped form Compose reads as $
 grep -Fxq '      - "echo $$A\nexit"' "$literal_file"
@@ -293,6 +298,16 @@ fi
 "$repo_dir/lib/export_to_compose.sh" --force --network-container vpn \
   "$literal_dir/inspect.json" "$literal_dir" >/dev/null 2>&1
 grep -Fxq '    network_mode: "container:vpn"' "$literal_file"
+grep -Fxq '            - {"capabilities":["gpu"],"count":"all"}' "$literal_file"
+grep -Fxq '      "net.core.somaxconn": "512"' "$literal_file"
+grep -Fxq '      "nofile":' "$literal_file"
+grep -Fxq '      - "192.0.2.1"' "$literal_file"
+# Synology exports carry the entrypoint as one string.
+# shellcheck disable=SC2016 # literal $ in, escaped $$ out
+printf '{"name":"stringy","image":"i","entrypoint":"/entry $X"}\n' > "$literal_dir/stringy.json"
+"$repo_dir/lib/export_to_compose.sh" "$literal_dir/stringy.json" "$literal_dir" >/dev/null
+# shellcheck disable=SC2016
+grep -Fxq '    entrypoint: "/entry $$X"' "$literal_dir/stringy.docker-compose.yml"
 printf 'Literal-value and unsupported-setting tests passed\n'
 
 selected_dir=$(mktemp -d)
@@ -368,6 +383,26 @@ fi
 [[ "$(line_of 'rename review-test.sdmf-backup review-test')" -lt "$(line_of 'start review-test')" ]]
 if grep -Fxq 'rm review-test.sdmf-backup' "$MOCK_DOCKER_LOG"; then
   printf 'Rollback removed the original container\n' >&2
+  exit 1
+fi
+# A leftover backup or a failed stop must end before anything is replaced.
+: > "$MOCK_DOCKER_LOG"
+: > "$MOCK_DOCKER_LOG.backup"
+if leftover_output=$(printf 'RECREATE\n' | "$repo_dir/sdmf" recreate "$next_dir" review-test 2>&1); then
+  printf 'Recreate ignored a leftover backup container\n' >&2
+  exit 1
+fi
+rm -f "$MOCK_DOCKER_LOG.backup"
+[[ "$leftover_output" = *'review-test.sdmf-backup already exists'* ]]
+if stop_output=$(printf 'RECREATE\n' | MOCK_STOP_FAILS=true \
+  "$repo_dir/sdmf" recreate "$next_dir" review-test 2>&1); then
+  printf 'Recreate continued after a failed stop\n' >&2
+  exit 1
+fi
+[[ "$stop_output" = *'it was not removed'* ]]
+grep -Fxq 'start review-test' "$MOCK_DOCKER_LOG"
+if grep -Eq '^rm |up -d' "$MOCK_DOCKER_LOG"; then
+  printf 'Recreate replaced a container it could not stop\n' >&2
   exit 1
 fi
 # A container this tool already migrated belongs to Compose; no rename dance.
@@ -461,7 +496,7 @@ if mixed_output=$("$repo_dir/lib/list_containers.sh" --compose-dir "$mixed_dir" 
   printf 'A failed container was reported as converted\n' >&2
   exit 1
 fi
-[[ "$mixed_output" == *'Conversion failed earlier for: plain-app'* ]]
+[[ "$mixed_output" = *'Conversion failed earlier for: plain-app'* ]]
 printf 'Compose-managed next-container tests passed\n'
 
 dep_dir=$(mktemp -d)
@@ -481,6 +516,18 @@ jq -e '.containers["vpn-gw"].conversion == "written"
   "$dep_dir/compose-export-manifest.json" >/dev/null
 dep_next=$("$repo_dir/lib/list_containers.sh" --compose-dir "$dep_dir" --container-dirs --next)
 [[ "$dep_next" == *"$dep_dir/net-dep-app"* ]]
+# Once the dependency is recreated its recorded ID is gone; the name comes from
+# the manifest written by the earlier run.
+MOCK_STALE_DEPENDENCY=$network_id "$repo_dir/lib/list_containers.sh" \
+  --compose-dir "$dep_dir" --container-dirs >/dev/null
+jq -e '.containers["net-dep-app"].network_dependency == "vpn-gw"' \
+  "$dep_dir/compose-export-manifest.json" >/dev/null
+if failed_output=$(DOCKER_FIXTURE=$(jq -c '.[0].Config.Env = ["MULTI=a\nb"]' <<< "$DOCKER_FIXTURE") \
+  "$repo_dir/lib/list_containers.sh" --compose-dir "$(mktemp -d)" --container-dirs 2>&1); then
+  printf 'Failed conversions were reported as success\n' >&2
+  exit 1
+fi
+[[ "$failed_output" = *'conversion failed for: net-dep-app vpn-gw'* ]]
 printf 'Network-dependency hint and ordering tests passed\n'
 
 for script in "$repo_dir"/lib/*.sh "$repo_dir"/tests/*.sh "$repo_dir"/sdmf; do

@@ -18,7 +18,7 @@ flunk() {
   failures=$((failures + 1))
 }
 check() {
-  local description=$1
+  local description="$1"
   shift
   if "$@"; then pass "$description"; else flunk "$description"; fi
 }
@@ -83,7 +83,7 @@ id_of() { docker inspect "$1" --format '{{.Id}}' 2>/dev/null || true; }
 
 # Compare property by property so a failure names what was lost.
 compare_snapshots() {
-  local label=$1 before=$2 after=$3 key
+  local label="$1" before="$2" after="$3" key
   for key in $(jq -r 'keys[]' "$before"); do
     if diff -u <(jq -S --arg k "$key" '.[$k]' "$before") \
       <(jq -S --arg k "$key" '.[$k]' "$after") >"$test_tmp/diff" 2>&1; then

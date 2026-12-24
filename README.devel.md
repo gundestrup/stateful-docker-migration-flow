@@ -121,7 +121,7 @@ pass normalizes any supported export into one canonical record; the
 emitter consumes only that shape. Today two inputs exist:
 
 - `docker inspect` JSON → rewritten by the `docker_inspect_to_export` jq
-  function (detected via `has("Config") and has("HostConfig")`)
+  function in `lib/inspect_to_export.jq` (detected via `has("Config") and has("HostConfig")`)
 - Synology Container Manager export → already in record shape, passed
   through unchanged
 

@@ -20,6 +20,7 @@ directly on a NAS.
 | `sdmf` | Menu + non-interactive entry point (`doctor`, `list`, `next`, `export-all`, `validate`, `recreate`, `compose-recreate`, `manifest`) — the only root-level executable |
 | `lib/list_containers.sh` | Inventory table, export orchestration, manifest (`compose-export-manifest.json`) |
 | `lib/export_to_compose.sh` | `docker inspect` / Synology-JSON → Compose + env converter |
+| `lib/inspect_to_export.jq` | `docker inspect` → canonical record normalizer used by the converter |
 | `lib/container_recreate.sh` | Best-effort `docker run` hint (secrets redacted, args shell-escaped) |
 | `lib/platform.sh` | Platform detection (`SDMF_PLATFORM`) + runtime/Compose abstraction (`DOCKER_BIN`) |
 

@@ -41,6 +41,15 @@ sdmf_default_output_root() {
   esac
 }
 
+# True for a full 64-digit hexadecimal container ID (as opposed to a name).
+sdmf_is_container_id() {
+  [ "${#1}" -eq 64 ] || return 1
+  case "$1" in
+    *[!0-9a-f]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 # Run a Compose command against whichever provider is installed:
 # "<runtime> compose" plugin, legacy docker-compose, or podman-compose.
 sdmf_compose() {

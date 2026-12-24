@@ -92,7 +92,7 @@ manifest_conversion_for() {
 }
 
 manifest_netdep_for() {
-  local name=$1
+  local name="$1"
   if [[ -n "$manifest_file" ]] && [[ -f "$manifest_file" ]]; then
     jq -r --arg name "$name" '.containers[$name].network_dependency // empty' "$manifest_file" 2>/dev/null || true
   fi
@@ -458,7 +458,7 @@ if [[ -n "$compose_dir" ]]; then
     container_args=(${converter_args[@]+"${converter_args[@]}"})
     netdep=$(netdep_for "$container")
     # A bare 64-hex ID means the dependency could not be resolved to a name.
-    if [[ -n "$netdep" ]] && [[ ! "$netdep" =~ ^[0-9a-f]{64}$ ]]; then
+    if [[ -n "$netdep" ]] && ! sdmf_is_container_id "$netdep"; then
       container_args+=(--network-container "$netdep")
     fi
     if "${SCRIPT_DIR}/export_to_compose.sh" ${container_args[@]+"${container_args[@]}"} \
